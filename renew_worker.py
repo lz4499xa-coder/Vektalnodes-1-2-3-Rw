@@ -18,12 +18,16 @@ class RenewResult:
     screenshot_path: str | None = None
 
 
+def log(name: str, msg: str):
+    """不使用方括号，避免多行 JSON Secret 触发 GitHub Actions 日志误打码"""
+    print(f"INFO | {name} | {msg}", flush=True)
+
+
 def human_sleep(min_s: float = 1.0, max_s: float = 2.6):
     time.sleep(random.uniform(min_s, max_s))
 
 
 def _pick_viewport(identity: str) -> dict:
-    """为同一账号固定同一桌面分辨率，不同账号错开分辨率，避免每次随机跳变"""
     pool = [
         {"width": 1366, "height": 768},
         {"width": 1440, "height": 900},
@@ -35,7 +39,6 @@ def _pick_viewport(identity: str) -> dict:
 
 
 def _safe_wait_networkidle(page: Page, timeout: int = 12000):
-    """Dashboard 存在实时在线状态连接，networkidle 可能超时，需容错"""
     try:
         page.wait_for_load_state("networkidle", timeout=timeout)
     except Exception:
@@ -56,10 +59,6 @@ def _sanitize_filename(name: str) -> str:
 
 
 def _check_confirm_checkbox(page: Page) -> bool:
-    """
-    勾选 'I confirm I am at least 13...' 复选框。
-    只点击 checkbox 本身或标签左侧区域，避免误点末尾的 Terms / Privacy Policy 链接。
-    """
     checkbox = page.locator('input[type="checkbox"]').first
     if checkbox.count() > 0:
         try:
@@ -73,7 +72,6 @@ def _check_confirm_checkbox(page: Page) -> bool:
         except Exception:
             pass
 
-        # 若为自定义样式隐藏原生 input，尝试点击其外层容器最左侧（避开右侧文字链接）
         try:
             box = checkbox.bounding_box()
             if box and box["width"] > 0 and box["height"] > 0:
@@ -84,7 +82,6 @@ def _check_confirm_checkbox(page: Page) -> bool:
         except Exception:
             pass
 
-        # 兜底：通过关联 label 左侧小方块位置点击
         try:
             label = page.locator('label:has(input[type="checkbox"]), label:has-text("I confirm")').first
             if label.count() > 0:
@@ -97,14 +94,12 @@ def _check_confirm_checkbox(page: Page) -> bool:
         except Exception:
             pass
 
-        # 最后兜底：强制勾选
         try:
             checkbox.check(force=True)
             return checkbox.is_checked()
         except Exception:
             pass
 
-    # 若页面使用 role="checkbox" 自定义组件
     role_cb = page.locator('[role="checkbox"]').first
     if role_cb.count() > 0:
         role_cb.scroll_into_view_if_needed()
@@ -139,29 +134,59 @@ def _extract_next_renewal_hint(body_text: str) -> str:
     return ""
 
 
-def _find_enabled_renew_buttons(page: Page):
-    """查找页面主体中的 'Renew for FREE'（或可点击的 Renew）按钮，排除侧边栏导航"""
-    buttons = []
-    # 优先精确匹配 VektalNodes 续期按钮文案
-    primary = page.locator('button:has-text("Renew for FREE")')
-    count = primary.count()
-    if count > 0:
-        for i in range(count):
-            btn = primary.nth(i)
+def _is_active_text(body_text: str) -> bool:
+    return (
+        "Renewal successful" in body_text
+        or "Free renewal cycle is active" in body_text
+        or ("Current" in body_text and "Renewal required" not in body_text)
+    )
+
+
+def _goto_renewal_page(page: Page, name: str, prefer_nav_click: bool = True):
+    """确保进入 /renewal-costs 页面"""
+    if prefer_nav_click:
+        renew_nav = page.locator('a[href*="renewal"], a:has-text("Renew Server")').first
+        if renew_nav.count() > 0 and renew_nav.is_visible():
+            log(name, "点击左侧 Renew Server 导航...")
+            renew_nav.click()
             try:
-                if btn.is_visible() and not btn.is_disabled():
-                    buttons.append(btn)
+                page.wait_for_url(lambda u: "renewal" in u, timeout=12000)
             except Exception:
-                pass
+                log(name, f"导航点击未跳转到续期页（当前 URL: {page.url}），改用直达 /renewal-costs")
+
+    if "renewal" not in page.url:
+        page.goto(f"{SITE_BASE}/renewal-costs", wait_until="domcontentloaded")
+
+    _safe_wait_networkidle(page, timeout=12000)
+    human_sleep(3.5, 5.5)
+    log(name, f"当前所在页面: {page.url}")
+
+
+def _find_enabled_renew_buttons(page: Page):
+    """仅在 /renewal-costs 页面主体中查找可点击的续期按钮，严格排除侧边栏导航"""
+    if "renewal" not in page.url:
+        return []
+
+    buttons = []
+    primary = page.locator('button:has-text("Renew for FREE")')
+    for i in range(primary.count()):
+        btn = primary.nth(i)
+        try:
+            if btn.is_visible() and not btn.is_disabled():
+                buttons.append(btn)
+        except Exception:
+            pass
+    if buttons:
         return buttons
 
-    # 兜底匹配主体区域内的 Renew 按钮（排除侧边栏和 disabled 状态）
-    fallback = page.locator('main button:has-text("Renew"), [class*="content"] button:has-text("Renew")')
+    # 兜底匹配主体内的 Renew 按钮（排除 nav/aside 侧边栏与 Renewing/Renew Server 文案）
+    fallback = page.locator('main button:has-text("Renew")')
     for i in range(fallback.count()):
         btn = fallback.nth(i)
         try:
-            txt = (btn.inner_text() or "").strip().lower()
-            if "renewing" in txt:
+            txt = (btn.inner_text() or "").strip()
+            low = txt.lower()
+            if not txt or "renewing" in low or "renew server" in low:
                 continue
             if btn.is_visible() and not btn.is_disabled():
                 buttons.append(btn)
@@ -211,13 +236,14 @@ def run_account_renew(
 
         try:
             # 1. 打开登录页
+            log(name, "正在打开登录页 /login ...")
             page.goto(f"{SITE_BASE}/login", wait_until="domcontentloaded")
             _safe_wait_networkidle(page, timeout=12000)
             human_sleep(2.5, 4.5)
 
-            # 检测是否遭遇 Cloudflare 拦截
             page_title = (page.title() or "").lower()
             if "just a moment" in page_title or "attention required" in page_title:
+                log(name, "检测到 Cloudflare 检查，等待自动通过...")
                 human_sleep(6.0, 9.0)
                 page_title = (page.title() or "").lower()
                 if "just a moment" in page_title or "attention required" in page_title:
@@ -225,7 +251,8 @@ def run_account_renew(
                     page.screenshot(path=shot, full_page=False)
                     return RenewResult(name, exit_ip, "FAILED", "触发 Cloudflare 盾拦截，建议更换纯净度更高的节点", shot)
 
-            # 2. 填写邮箱和密码
+            # 2. 输入邮箱与密码
+            log(name, "输入邮箱与密码...")
             email_input = page.locator('input[type="email"], input[name="email"], input[placeholder*="email" i]').first
             pwd_input = page.locator('input[type="password"], input[name="password"]').first
 
@@ -237,7 +264,8 @@ def run_account_renew(
             _human_type(page, pwd_input, password)
             human_sleep(0.7, 1.5)
 
-            # 3. 必须先勾选 "I confirm..." 复选框，Sign In 按钮才会启用
+            # 3. 勾选确认复选框
+            log(name, "勾选 I confirm 年龄与条款复选框...")
             checked = _check_confirm_checkbox(page)
             if not checked:
                 shot = os.path.join(screenshot_dir, f"{safe_name}_checkbox_failed.png")
@@ -246,14 +274,13 @@ def run_account_renew(
 
             human_sleep(0.6, 1.4)
 
-            # 4. 等待 Sign In 按钮激活后点击
+            # 4. 点击 Sign In
             sign_in_btn = _find_sign_in_button(page)
             if sign_in_btn is None:
                 shot = os.path.join(screenshot_dir, f"{safe_name}_signin_missing.png")
                 page.screenshot(path=shot, full_page=False)
                 return RenewResult(name, exit_ip, "FAILED", "未找到 Sign In 登录按钮", shot)
 
-            # 最多等待 5 秒确认按钮已解锁
             for _ in range(10):
                 if not sign_in_btn.is_disabled():
                     break
@@ -264,9 +291,9 @@ def run_account_renew(
                 page.screenshot(path=shot, full_page=False)
                 return RenewResult(name, exit_ip, "FAILED", "勾选确认框后 Sign In 按钮仍处于禁用状态", shot)
 
+            log(name, "点击 Sign In 登录...")
             sign_in_btn.click()
 
-            # 等待登录跳转到 Dashboard
             try:
                 page.wait_for_url(lambda u: "/login" not in u, timeout=25000)
             except Exception:
@@ -279,21 +306,12 @@ def run_account_renew(
                 page.screenshot(path=shot, full_page=False)
                 return RenewResult(name, exit_ip, "FAILED", "登录失败（请检查邮箱密码或查看截图是否出现验证）", shot)
 
-            # 5. 从 Dashboard 点击左侧 "Renew Server" 进入续期页（模拟真人点击路径）
-            renew_nav = page.locator('a[href*="renewal"], a:has-text("Renew Server")').first
-            if renew_nav.count() > 0 and renew_nav.is_visible():
-                renew_nav.click()
-                try:
-                    page.wait_for_url(lambda u: "renewal" in u, timeout=20000)
-                except Exception:
-                    page.goto(f"{SITE_BASE}/renewal-costs", wait_until="domcontentloaded")
-            else:
-                page.goto(f"{SITE_BASE}/renewal-costs", wait_until="domcontentloaded")
+            log(name, f"登录成功，当前页面: {page.url}")
 
-            _safe_wait_networkidle(page, timeout=12000)
-            human_sleep(3.5, 5.5)
+            # 5. 进入 Renew Server 页面
+            _goto_renewal_page(page, name, prefer_nav_click=True)
 
-            # 6. 检查是否存在可点击的 "Renew for FREE" 按钮
+            # 6. 查找并点击可续期按钮
             renew_buttons = _find_enabled_renew_buttons(page)
             if renew_buttons:
                 clicked_count = 0
@@ -302,34 +320,37 @@ def run_account_renew(
                     if not current_btns:
                         break
                     target_btn = current_btns[0]
+                    btn_label = (target_btn.inner_text() or "").strip()
+                    log(name, f"检测到可续期按钮 '{btn_label}'，准备点击...")
                     target_btn.scroll_into_view_if_needed()
                     human_sleep(0.8, 1.6)
                     target_btn.click()
                     clicked_count += 1
 
-                    # 等待 "Renewing..." 变为成功或活跃状态（最长 25 秒）
+                    # 等待续期响应（最多 25 秒）
                     deadline = time.time() + 25
                     while time.time() < deadline:
+                        if "renewal" not in page.url:
+                            log(name, f"点击续期后页面跳转到了: {page.url}")
+                            break
                         txt = page.locator("body").inner_text()
-                        if (
-                            "Renewal successful" in txt
-                            or "Free renewal cycle is active" in txt
-                            or ("Current" in txt and "Renewal required" not in txt)
-                        ):
+                        if _is_active_text(txt):
+                            log(name, "页面已确认续期成功或进入活跃状态")
                             break
                         time.sleep(1.0)
                     human_sleep(2.5, 4.0)
+
+                # 若点击续期后被网站重定向回了 Dashboard，主动回到 /renewal-costs 验证状态并截图
+                if "renewal" not in page.url:
+                    log(name, "续期后页面不在 /renewal-costs，重新进入续期页核验状态并截图...")
+                    _goto_renewal_page(page, name, prefer_nav_click=False)
 
                 final_text = page.locator("body").inner_text()
                 hint = _extract_next_renewal_hint(final_text)
                 shot = os.path.join(screenshot_dir, f"{safe_name}_renewed.png")
                 page.screenshot(path=shot, full_page=False)
 
-                if (
-                    "Renewal successful" in final_text
-                    or "Free renewal cycle is active" in final_text
-                    or ("Current" in final_text and "Renewal required" not in final_text)
-                ):
+                if _is_active_text(final_text) or "Renewals look healthy" in final_text:
                     detail = f"续期成功（已点击 {clicked_count} 台服务器，新 48 小时周期已开启）"
                     if hint:
                         detail += f"；{hint}"
@@ -339,17 +360,15 @@ def run_account_renew(
                     name,
                     exit_ip,
                     "FAILED",
-                    f"已点击续期按钮({clicked_count}次)，但页面未确认进入活跃状态，请查看截图",
+                    f"已点击续期按钮({clicked_count}次)，但页面未确认进入活跃状态（当前 URL: {page.url}），请查看截图",
                     shot,
                 )
 
-            # 7. 未出现可点击续期按钮 -> 判断是否处于 48 小时活跃期内
+            # 7. 未发现可点击的续期按钮，判断活跃状态
             body_text = page.locator("body").inner_text()
             hint = _extract_next_renewal_hint(body_text)
-            if (
-                "Free renewal cycle is active" in body_text
-                or ("Current" in body_text and "active" in body_text.lower())
-            ):
+            if _is_active_text(body_text) or "Renewals look healthy" in body_text:
+                log(name, f"无需续期，服务器处于活跃期 ({hint or 'active'})")
                 shot = os.path.join(screenshot_dir, f"{safe_name}_active.png")
                 page.screenshot(path=shot, full_page=False)
                 detail = "服务器处于 48 小时免费活跃期内，暂无需续期"
@@ -357,11 +376,13 @@ def run_account_renew(
                     detail += f"（{hint}）"
                 return RenewResult(name, exit_ip, "ACTIVE", detail, shot)
 
+            log(name, f"未识别到明确续期状态，当前 URL: {page.url}")
             shot = os.path.join(screenshot_dir, f"{safe_name}_unknown.png")
             page.screenshot(path=shot, full_page=False)
-            return RenewResult(name, exit_ip, "FAILED", "进入续期页但未识别到服务器状态或续期按钮，请查看截图", shot)
+            return RenewResult(name, exit_ip, "FAILED", f"未识别到服务器状态或续期按钮（URL: {page.url}），请查看截图", shot)
 
         except Exception as e:
+            log(name, f"执行异常: {e}")
             shot = os.path.join(screenshot_dir, f"{safe_name}_error.png")
             try:
                 page.screenshot(path=shot, full_page=False)
