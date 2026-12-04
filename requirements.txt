@@ -1,0 +1,2 @@
+patchright
+requests[socks]==2.32.3
