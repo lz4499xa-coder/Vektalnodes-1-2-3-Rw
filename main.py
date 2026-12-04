@@ -10,7 +10,6 @@ from notifier import send_telegram_report, esc
 
 
 def mask_ip(ip: str) -> str:
-    """脱敏末段，既隐藏完整 IP 又方便核对多账号是否在同网段撞车"""
     if "." in ip:
         parts = ip.split(".")
         if len(parts) == 4:
@@ -35,17 +34,14 @@ def main():
     if not isinstance(accounts, list) or not accounts:
         raise SystemExit("VEKTAL_ACCOUNTS 必须是非空 JSON 数组")
 
-    # 1. 启动前随机延迟（1~8 分钟），打散固定 Cron 特征
     if not skip_jitter:
         delay = random.randint(60, 480)
-        print(f"[INFO] 风控随机抖动：等待 {delay} 秒后开始执行...")
+        print(f"INFO | 风控随机抖动：等待 {delay} 秒后开始执行...", flush=True)
         time.sleep(delay)
 
-    # 2. 获取 GitHub Runner 真实直连 IP，用于后续防泄漏比对
     direct_ip = get_public_ip()
-    print(f"[INFO] GitHub Runner 本机 IP: {mask_ip(direct_ip)}")
+    print(f"INFO | GitHub Runner 本机 IP: {mask_ip(direct_ip)}", flush=True)
 
-    # 3. 乱序执行并记录已使用的出口 IP，防止多账号误绑同一落地节点
     random.shuffle(accounts)
     used_exit_ips: set[str] = set()
     now_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
@@ -61,7 +57,7 @@ def main():
                 f"原因: 未配置独立 sing-box 节点，已禁止直连访问\n"
                 f"时间: {now_str}"
             )
-            print(f"[WARN] [{acc_name}] 未配置代理节点，已跳过")
+            print(f"WARN | {acc_name} | 未配置代理节点，已跳过", flush=True)
             send_telegram_report(tg_token, tg_chat_id, msg)
             continue
 
@@ -69,18 +65,16 @@ def main():
         try:
             exit_ip = proxy.start()
 
-            # 同次运行出口 IP 重复熔断，杜绝多号同 IP 串号封禁
             if exit_ip in used_exit_ips:
                 raise RuntimeError(
                     f"风控拦截：出口 IP ({mask_ip(exit_ip)}) 与其他账号重复，已中止本次登录，请更换独立节点"
                 )
             used_exit_ips.add(exit_ip)
 
-            print(f"[INFO] [{acc_name}] sing-box 就绪，出口 IP: {mask_ip(exit_ip)}")
+            print(f"INFO | {acc_name} | sing-box 就绪，出口 IP: {mask_ip(exit_ip)}", flush=True)
             res = run_account_renew(acc, proxy_url=proxy.http_proxy_url, exit_ip=exit_ip)
-            print(f"[INFO] [{acc_name}] 结果: {res.status} - {res.message}")
+            print(f"INFO | {acc_name} | 最终结果: {res.status} - {res.message}", flush=True)
 
-            # 若开启仅变动通知且当前为无需续期的 ACTIVE，则静默跳过推送
             if notify_only_on_action and res.status == "ACTIVE":
                 pass
             else:
@@ -102,15 +96,14 @@ def main():
                 f"原因: {esc(e)}\n"
                 f"时间: {now_str}"
             )
-            print(f"[ERROR] [{acc_name}] {e}")
+            print(f"ERROR | {acc_name} | {e}", flush=True)
             send_telegram_report(tg_token, tg_chat_id, err_msg)
         finally:
             proxy.stop()
 
-        # 账号间随机冷却，避免并发或密集请求
         if idx < len(accounts) - 1:
             gap = random.randint(25, 55)
-            print(f"[INFO] 账号冷却等待 {gap} 秒...")
+            print(f"INFO | 账号冷却等待 {gap} 秒...", flush=True)
             time.sleep(gap)
 
 
