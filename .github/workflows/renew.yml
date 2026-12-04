@@ -1,0 +1,59 @@
+name: VektalNodes Auto Renew
+
+on:
+  schedule:
+    # UTC 03:43 和 15:43（对应北京时间 11:43 和 23:43），避开面板开机时段并叠加 1~8 分钟随机延迟
+    - cron: '43 3,15 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_jitter:
+        description: '手动运行时跳过随机等待 (true/false)'
+        required: false
+        default: 'true'
+
+jobs:
+  renew:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install sing-box (latest linux-amd64)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SB_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+            | grep -oE 'https://[^"]+linux-amd64\.tar\.gz' | head -n 1)
+          if [ -z "$SB_URL" ]; then
+            echo "获取 sing-box 下载链接失败"
+            exit 1
+          fi
+          curl -L "$SB_URL" -o sing-box.tar.gz
+          tar -xzf sing-box.tar.gz
+          sudo mv sing-box-*/sing-box /usr/local/bin/sing-box
+          sudo chmod +x /usr/local/bin/sing-box
+          sing-box version
+
+      - name: Install Python dependencies & Patchright Chromium
+        run: |
+          pip install -r requirements.txt
+          patchright install chromium
+          patchright install-deps chromium
+
+      - name: Run VektalNodes Auto Renew
+        env:
+          VEKTAL_ACCOUNTS: ${{ secrets.VEKTAL_ACCOUNTS }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SKIP_JITTER: ${{ github.event.inputs.skip_jitter || 'false' }}
+          NOTIFY_ONLY_ON_ACTION: ${{ vars.NOTIFY_ONLY_ON_ACTION || 'false' }}
+        run: |
+          python main.py
